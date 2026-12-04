@@ -88,3 +88,71 @@ export function buildPriceSeries(rows: HvaKosterRow[], area: PriceArea): { serie
     notes,
   };
 }
+
+// ---------------------------------------------------------------- dekning (vises før analysen lages)
+
+/** Kilden har historiske priser fra og med denne datoen. Første hele kalenderår er 2022. */
+export const SPOT_FIRST_DAY = "2021-12-01";
+export const SPOT_SOURCE = "hvakosterstrommen.no";
+export const SPOT_SOURCE_URL = "https://www.hvakosterstrommen.no/strompris-api";
+
+/** Hele kalenderår kilden har data for, nyeste først. Inneværende år velges som «hittil i år». */
+export function spotYears(today = new Date()) {
+  const first = Number(SPOT_FIRST_DAY.slice(0, 4)) + 1;
+  const last = today.getFullYear() - 1;
+  return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => last - i);
+}
+
+export interface SpotGap {
+  from: string;
+  to: string;
+  days: number;
+  /** før = før kilden starter, fremtid = ikke publisert ennå, mangler = kilden har ikke døgnet */
+  reason: "før" | "fremtid" | "mangler";
+}
+
+export interface SpotCoverage {
+  /** Ønsket periode (lokale datoer, inkl.) */
+  from: string;
+  to: string;
+  days: number;
+  /** Døgn med priser */
+  coveredDays: number;
+  /** Første og siste døgn med priser i perioden */
+  firstDay: string | null;
+  lastDay: string | null;
+  /** Døgn med færre enn 23 timer i kilden */
+  partialDays: string[];
+  gaps: SpotGap[];
+  complete: boolean;
+}
+
+/** Dekning for perioden ut fra antall prisrader per døgn (0 = mangler). Ren funksjon, testbar. */
+export function spotCoverage(from: string, to: string, rowsPerDay: Map<string, number>, today: string): SpotCoverage {
+  const days: string[] = [];
+  for (let d = new Date(`${from}T00:00:00Z`); d.toISOString().slice(0, 10) <= to; d.setUTCDate(d.getUTCDate() + 1)) days.push(d.toISOString().slice(0, 10));
+  const gaps: SpotGap[] = [];
+  const partialDays: string[] = [];
+  let covered = 0;
+  let firstDay: string | null = null;
+  let lastDay: string | null = null;
+  for (const day of days) {
+    const n = rowsPerDay.get(day) ?? 0;
+    if (n > 0) {
+      covered++;
+      firstDay ??= day;
+      lastDay = day;
+      if (n < 23) partialDays.push(day);
+      continue;
+    }
+    const reason: SpotGap["reason"] = day < SPOT_FIRST_DAY ? "før" : day > today ? "fremtid" : "mangler";
+    const prev = gaps[gaps.length - 1];
+    const prevNext = prev && new Date(`${prev.to}T00:00:00Z`);
+    prevNext?.setUTCDate(prevNext.getUTCDate() + 1);
+    if (prev && prev.reason === reason && prevNext!.toISOString().slice(0, 10) === day) {
+      prev.to = day;
+      prev.days++;
+    } else gaps.push({ from: day, to: day, days: 1, reason });
+  }
+  return { from, to, days: days.length, coveredDays: covered, firstDay, lastDay, partialDays, gaps, complete: covered === days.length && partialDays.length === 0 };
+}

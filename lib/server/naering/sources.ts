@@ -5,7 +5,7 @@ import "server-only";
 // Et sendt tilbud påvirkes aldri: grunnlaget kopieres til låste serier når tilbudet lagres.
 import { asJson, sql } from "@/lib/server/db";
 import { HttpError } from "@/lib/server/http";
-import { hvaKosterUrl, type HvaKosterRow, type PriceArea } from "@/lib/naering/prices";
+import { SPOT_FIRST_DAY, hvaKosterUrl, spotCoverage, type HvaKosterRow, type PriceArea } from "@/lib/naering/prices";
 import { pvgisUrl, type PvgisVersion, type RoofSurface } from "@/lib/naering/pvgis";
 import { priceAreaFromCounty } from "@/lib/naering/settings";
 import { gridAreaFrom, namesFromNve, nveIdentifyUrl, type GridAreaResult } from "@/lib/naering/gridarea";
@@ -59,6 +59,32 @@ export async function spotRows(area: PriceArea, from: string, to: string, refres
     );
   }
   return { rows: days.flatMap((d) => have.get(d) ?? []), unavailable, fetched: missing.length - unavailable.length };
+}
+
+/** Dagens dato i Norge (YYYY-MM-DD). */
+export const osloToday = () => new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Oslo" });
+
+/**
+ * Hvilke døgn i [from, to] som har spotpriser. fetch = hent det som mangler fra kilden først
+ * (bare døgn kilden kan ha: fra 1.12.2021 til og med i dag). refresh = hent alt på nytt.
+ */
+export async function spotStatus(area: PriceArea, from: string, to: string, opts: { fetch?: boolean; refresh?: boolean } = {}) {
+  const today = osloToday();
+  const a = from < SPOT_FIRST_DAY ? SPOT_FIRST_DAY : from;
+  const b = to > today ? today : to;
+  let fetched = 0;
+  let unavailable: string[] = [];
+  if ((opts.fetch || opts.refresh) && a <= b) {
+    const r = await spotRows(area, a, b, opts.refresh);
+    fetched = r.fetched;
+    unavailable = r.unavailable;
+  }
+  const rows = await sql<{ day: Date; n: number; fetched_at: Date }[]>`
+    select day, jsonb_array_length(rows) as n, fetched_at from calc.spot_prices
+    where price_area = ${area} and day between ${from} and ${to}`;
+  const perDay = new Map(rows.map((r) => [isoDay(new Date(r.day)), Number(r.n)]));
+  const last = rows.reduce<Date | null>((m, r) => (!m || r.fetched_at > m ? r.fetched_at : m), null);
+  return { coverage: spotCoverage(from, to, perDay, today), fetched, unavailable: unavailable.length, fetchedAt: last?.toISOString() ?? null };
 }
 
 // ---------------------------------------------------------------- PVGIS
