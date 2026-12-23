@@ -5,26 +5,32 @@ import "server-only";
 // Et sendt tilbud påvirkes aldri: grunnlaget kopieres til låste serier når tilbudet lagres.
 import { asJson, sql } from "@/lib/server/db";
 import { HttpError } from "@/lib/server/http";
-import { SPOT_FIRST_DAY, hvaKosterUrl, spotCoverage, type HvaKosterRow, type PriceArea } from "@/lib/naering/prices";
+import { SPOT_FIRST_DAY, SPOT_SOURCE, hvaKosterUrl, spotCoverage, type HvaKosterRow, type PriceArea } from "@/lib/naering/prices";
 import { pvgisUrl, type PvgisVersion, type RoofSurface } from "@/lib/naering/pvgis";
 import { priceAreaFromCounty } from "@/lib/naering/settings";
 import { gridAreaFrom, namesFromNve, nveIdentifyUrl, type GridAreaResult } from "@/lib/naering/gridarea";
 
 const UA = { "user-agent": "soleklart-kalkulator (naeringsanalyse)" };
 
-async function fetchJson(url: string, label: string, tries = 3): Promise<unknown> {
+/** retryTimeout = false: en kilde som ikke svarer innen tiden, prøves ikke igjen (sparer tid når den er nede). */
+async function fetchJson(
+  url: string,
+  label: string,
+  { tries = 3, timeoutMs = 20_000, retryTimeout = true }: { tries?: number; timeoutMs?: number; retryTimeout?: boolean } = {},
+): Promise<unknown> {
   let last = "";
   for (let i = 1; i <= tries; i++) {
     try {
-      const res = await fetch(url, { headers: UA, cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      const res = await fetch(url, { headers: UA, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
       if (res.status === 404) return null;
       if (res.ok) return await res.json();
       last = `HTTP ${res.status}`;
       if (res.status < 500 && res.status !== 429) break;
     } catch (e) {
       last = (e as Error).message;
+      if (!retryTimeout && (e as Error).name === "TimeoutError") break;
     }
-    await new Promise((r) => setTimeout(r, 500 * i));
+    if (i < tries) await new Promise((r) => setTimeout(r, 500 * i));
   }
   throw new HttpError(502, `${label} svarte ikke (${last}). Prøv igjen, eller bruk lagret grunnlag.`, "SOURCE_UNAVAILABLE");
 }
@@ -33,32 +39,62 @@ async function fetchJson(url: string, label: string, tries = 3): Promise<unknown
 
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 
-/** Spotpriser for alle døgn i [from, to] (lokale datoer). Henter manglende døgn parallelt (maks 8 samtidig). */
+/** Så lenge henter vi døgnfiler i ett kall (tjenesten stoppes etter 60 s). Resten hentes ved neste forsøk. */
+const SPOT_BUDGET_MS = 40_000;
+
+/**
+ * Spotpriser for alle døgn i [from, to] (lokale datoer). Henter manglende døgn parallelt (maks 8 samtidig).
+ * Hvert døgn lagres når det er hentet, og et døgn som feiler stopper ikke resten:
+ *  • unavailable = kilden har ikke døgnet
+ *  • failed = kilden svarte ikke, eller tiden gikk ut (hentes ved neste forsøk). error = årsaken
+ * refresh = hent alt på nytt. Døgn som feiler, beholder prisene som allerede er lagret.
+ */
 export async function spotRows(area: PriceArea, from: string, to: string, refresh = false) {
   const days: string[] = [];
   for (let d = new Date(`${from}T00:00:00Z`); isoDay(d) <= to; d.setUTCDate(d.getUTCDate() + 1)) days.push(isoDay(d));
-  const cached = refresh
-    ? []
-    : await sql<{ day: Date; rows: HvaKosterRow[] }[]>`
-        select day, rows from calc.spot_prices where price_area = ${area} and day between ${from} and ${to}`;
+  const cached = await sql<{ day: Date; rows: HvaKosterRow[] }[]>`
+    select day, rows from calc.spot_prices where price_area = ${area} and day between ${from} and ${to}`;
   const have = new Map(cached.map((r) => [isoDay(new Date(r.day)), r.rows]));
-  const missing = days.filter((d) => !have.has(d));
+  const wanted = refresh ? days : days.filter((d) => !have.has(d));
   const unavailable: string[] = [];
-  for (let i = 0; i < missing.length; i += 8) {
+  let fetched = 0;
+  let error: string | null = null;
+  const stopAt = Date.now() + SPOT_BUDGET_MS;
+  for (let i = 0; i < wanted.length; i += 8) {
+    if (Date.now() > stopAt) {
+      error ??= "Hentingen tok for lang tid";
+      break;
+    }
+    const batch = wanted.slice(i, i + 8);
+    let failures = 0;
     await Promise.all(
-      missing.slice(i, i + 8).map(async (day) => {
+      batch.map(async (day) => {
         const [y, m, d] = day.split("-").map(Number);
-        const rows = (await fetchJson(hvaKosterUrl(area, y, m, d), "hvakosterstrommen.no")) as HvaKosterRow[] | null;
-        if (!rows?.length) return unavailable.push(day);
+        let rows: HvaKosterRow[] | null;
+        try {
+          rows = (await fetchJson(hvaKosterUrl(area, y, m, d), SPOT_SOURCE, { timeoutMs: 8_000 })) as HvaKosterRow[] | null;
+        } catch (e) {
+          failures++;
+          error = (e as Error).message;
+          return;
+        }
+        if (!rows?.length) {
+          if (!have.has(day)) unavailable.push(day);
+          return;
+        }
         have.set(day, rows);
+        fetched++;
         await sql`
           insert into calc.spot_prices (price_area, day, rows, source)
           values (${area}, ${day}, ${asJson(rows)}, 'hvakosterstrommen.no')
           on conflict (price_area, day) do update set rows = excluded.rows, fetched_at = now()`;
       }),
     );
+    // Hele puljen feilet: kilden er nede, så det hjelper ikke å prøve resten nå
+    if (failures === batch.length) break;
   }
-  return { rows: days.flatMap((d) => have.get(d) ?? []), unavailable, fetched: missing.length - unavailable.length };
+  const failed = days.filter((d) => !have.has(d) && !unavailable.includes(d));
+  return { rows: days.flatMap((d) => have.get(d) ?? []), unavailable, failed, error, fetched };
 }
 
 /** Dagens dato i Norge (YYYY-MM-DD). */
@@ -74,17 +110,19 @@ export async function spotStatus(area: PriceArea, from: string, to: string, opts
   const b = to > today ? today : to;
   let fetched = 0;
   let unavailable: string[] = [];
+  let error: string | null = null;
   if ((opts.fetch || opts.refresh) && a <= b) {
     const r = await spotRows(area, a, b, opts.refresh);
     fetched = r.fetched;
     unavailable = r.unavailable;
+    error = r.error;
   }
   const rows = await sql<{ day: Date; n: number; fetched_at: Date }[]>`
     select day, jsonb_array_length(rows) as n, fetched_at from calc.spot_prices
     where price_area = ${area} and day between ${from} and ${to}`;
   const perDay = new Map(rows.map((r) => [isoDay(new Date(r.day)), Number(r.n)]));
   const last = rows.reduce<Date | null>((m, r) => (!m || r.fetched_at > m ? r.fetched_at : m), null);
-  return { coverage: spotCoverage(from, to, perDay, today), fetched, unavailable: unavailable.length, fetchedAt: last?.toISOString() ?? null };
+  return { coverage: spotCoverage(from, to, perDay, today), fetched, unavailable: unavailable.length, error, fetchedAt: last?.toISOString() ?? null };
 }
 
 // ---------------------------------------------------------------- PVGIS
@@ -106,7 +144,7 @@ export async function pvgisReference(
     if (hit) return { response: hit.response, key, fetchedAt: hit.fetched_at.toISOString(), cached: true };
   }
   const url = pvgisUrl(version, r2(lat), r2(lon), { id: "ref", kwp: 1, tiltDeg: Math.round(s.tiltDeg), azimuthDeg: Math.round(s.azimuthDeg), lossPct: s.lossPct, meteringPointId: "-" }, year);
-  const response = await fetchJson(url, `PVGIS ${version.replace("_", ".")}`);
+  const response = await fetchJson(url, `PVGIS ${version.replace("_", ".")}`, { retryTimeout: false });
   if (!response) throw new HttpError(502, `PVGIS ${version} har ikke data for ${year} her`, "SOURCE_UNAVAILABLE");
   await sql`
     insert into calc.source_cache (key, kind, response) values (${key}, 'pvgis', ${asJson(response)})
@@ -161,7 +199,7 @@ export async function gridAreaAt(lat: number, lon: number, municipality: string 
   let names: string[] = [];
   let ok = false;
   try {
-    const json = await fetchJson(nveIdentifyUrl(lat, lon), "NVEs kart over nettområder", 2);
+    const json = await fetchJson(nveIdentifyUrl(lat, lon), "NVEs kart over nettområder", { tries: 2 });
     names = namesFromNve(json);
     ok = json != null;
     if (ok)

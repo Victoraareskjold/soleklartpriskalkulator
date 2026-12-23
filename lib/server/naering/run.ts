@@ -502,7 +502,20 @@ export async function prepareRun(analysis: AnalysisRow, opts: RunOptions): Promi
     if (p.valgtype !== "ordinaer") issues.push({ level: "advarsel", field: "tariff", message: `«${tariff.name}» gjelder bare kunder med særskilt avtale. Bruk den bare når kunden har avtalen.` });
   }
 
-  const prod = await production(s, opts, analysis.id, lat, lon, issues);
+  // Spotpriser og solproduksjon hentes hver for seg: er PVGIS nede, blir spotprisene likevel hentet og lagret.
+  const [spotRes, prodRes] = await Promise.allSettled([
+    spotRows(priceArea, firstDay, lastDay, opts.refresh),
+    production(s, opts, analysis.id, lat, lon, issues),
+  ]);
+  if (prodRes.status === "rejected") {
+    const e = prodRes.reason;
+    const spotOk = spotRes.status === "fulfilled" && !spotRes.value.unavailable.length && !spotRes.value.failed.length;
+    if (e instanceof HttpError && e.status === 502 && spotOk) throw new HttpError(e.status, `${e.message} Spotprisene er hentet og lagret.`, e.code);
+    throw e;
+  }
+  if (spotRes.status === "rejected") throw spotRes.reason;
+  const prod = prodRes.value;
+  const spot = spotRes.value;
 
   // ---- forbruk (hovedmåler og eventuelle andre målere)
   const loadFor = async (mpId: string, c: BusinessSettings["consumption"], who: string) => {
@@ -561,9 +574,10 @@ export async function prepareRun(analysis: AnalysisRow, opts: RunOptions): Promi
   }
 
   // ---- spotpriser
-  const spot = await spotRows(priceArea, firstDay, lastDay, opts.refresh);
   if (spot.unavailable.length)
     throw bad(`Mangler spotpriser for ${spot.unavailable.length} døgn (f.eks. ${spot.unavailable.slice(0, 2).join(", ")}). Prøv igjen senere.`);
+  if (spot.failed.length)
+    throw new HttpError(502, `Mangler spotpriser for ${spot.failed.length} døgn (f.eks. ${spot.failed.slice(0, 2).join(", ")}): ${spot.error}. Det som er hentet, er lagret. Prøv igjen.`, "SOURCE_UNAVAILABLE");
   const prices = buildPriceSeries(spot.rows, priceArea);
   notes.push(...prices.notes);
   const quarterLoad = consumption.level === 3 && consumption.series.resolutionMin === 15;
